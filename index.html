@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>TP-Fuhrparkmanagement 2.12.2</title>
+    <title>TP-Fuhrparkmanagement 2.12.3</title>
     <link rel="icon" href="favicon.ico">
     <link rel="stylesheet" href="style.css" />
   </head>
@@ -334,6 +334,27 @@
       </div>
     </div>
 
+    <div id="financingCorrectionModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="financingCorrectionTitle">
+      <div class="modal-box">
+        <div class="modal-head">
+          <h3 id="financingCorrectionTitle">Finanzierungseintrag</h3>
+          <button type="button" data-close="financingCorrectionModal" class="icon" aria-label="Schließen">×</button>
+        </div>
+        <p id="financingCorrectionSummary"></p>
+        <p id="financingCorrectionFallback"></p>
+        <p class="notice">Diese Änderung kann zurückliegende und zukünftige Verrechnungsbeträge ändern. Bereits erstellte Abrechnungen, Rechnungen und heruntergeladene CSV-Dateien bleiben unverändert.</p>
+        <form id="financingCorrectionForm">
+          <div id="financingCorrectionFields"></div>
+          <label>Begründung<textarea id="financingCorrectionReason" name="reason" rows="3" maxlength="300" required></textarea></label>
+          <p id="financingCorrectionError" class="error-text" role="alert"></p>
+          <div class="modal-actions">
+            <button type="button" data-close="financingCorrectionModal" class="secondary">Abbrechen</button>
+            <button type="submit" id="financingCorrectionSubmit">Korrektur speichern</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <div id="historyModal" class="modal hidden">
       <div class="modal-box modal-wide">
         <div class="modal-head">
@@ -388,6 +409,6 @@
       </div>
     </div>
 
-    <script type="module" src="js/app.js?v=2.12.2"></script>
+    <script type="module" src="js/app.js?v=2.12.3"></script>
   </body>
 </html>
