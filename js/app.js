@@ -11,6 +11,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  runTransaction,
   setDoc,
   writeBatch,
 } from "https://www.gstatic.com/firebasejs/12.16.0/firebase-firestore.js";
@@ -225,11 +226,13 @@ let baseData,
   year = String(new Date().getFullYear()),
   editing = false,
   draft = null,
+  financingEdit = null,
   currentUser = null,
   currentView = "all",
   settings = { ...defaultSettings };
 
 let loadingVisible = false;
+let savingVehicle = false;
 
 function showLoading(title = "Bitte warten …", message = "Daten werden verarbeitet.", progress = null) {
   const overlay = $("#loadingOverlay");
@@ -340,7 +343,6 @@ function normalizeVehicles() {
     v.damageFiles = v.damageFiles || [];
     v.appointments = v.appointments || [];
     v.history = v.history || [];
-    v.financingHistory = Array.isArray(v.financingHistory) ? v.financingHistory : [];
     v.annual = v.annual || {};
     v.master.LENGTH = v.master.LENGTH || "";
     v.master.WIDTH = v.master.WIDTH || "";
@@ -446,6 +448,7 @@ function bindStatic() {
     if (!canWrite()) return;
     editing = true;
     draft = structuredClone(current());
+    financingEdit = { month: financingMonthKey(new Date()), adoptMaster: false };
     toggleEdit();
     renderHeader();
     renderContent();
@@ -852,9 +855,15 @@ function renderMaster() {
     html += `<div class="field ${["AL", "D"].includes(col) ? "wide" : ""} ${calc ? "calculated" : ""}"><label>${esc(label)}${calc ? " · berechnet" : ""}</label>${editing ? inputFor(col, val, `master.${col}`, calc) : `<div class="value">${formatValue(col, val)}</div>`}</div>`;
   }
   if (activeTab === "eigentum") html += chargeBreakdown(v);
-  html += "</div></div>";
+  html += "</div>";
+  if (activeTab === "finanzierung") html += renderFinancingHistory(current());
+  html += "</div>";
   $("#tabContent").innerHTML = html;
   bindInputs();
+  const effectiveMonth = $("#financingEffectiveMonth");
+  if (effectiveMonth) effectiveMonth.oninput = () => { financingEdit.month = effectiveMonth.value; };
+  const adoptMaster = $("#financingAdoptMaster");
+  if (adoptMaster) adoptMaster.onchange = () => { financingEdit.adoptMaster = adoptMaster.checked; };
   $$("[name=vehicleStatus]").forEach(
     (r) =>
       (r.onchange = () => {
@@ -875,10 +884,10 @@ function chargeBreakdown(v) {
   const s = v.costSettings || costDefaults,
     items = [];
   if (s.financing) {
-    const currentFinancing = financingForMonth(v, y, now.getMonth());
-    const currentAmount = financingAmount(v, y, now.getMonth());
-    const finance = currentAmount > 0 ? [
-      /leasing|mietkauf/i.test(currentFinancing.kind) ? "Leasingrate" : "Interne Miete", currentAmount
+    const currentFinancing = financingForMonth(v === draft ? current() : v, y, now.getMonth());
+    const currentAmount = financingAmount(currentFinancing);
+    const finance = currentAmount !== 0 ? [
+      isLeaseFinancing(currentFinancing.kind) ? "Leasingrate" : "Interne Miete", currentAmount
     ] : null;
     if (finance) items.push(finance);
   }
@@ -997,7 +1006,7 @@ function bindInputs() {
       // Leasingrate und interne Miete dürfen für unterschiedliche Zeiträume nebeneinander bestehen.
       for (const y of [2025, 2026, 2027, 2028, 2029, 2030])
         recalc(draft, String(y));
-      if (event?.type === "change" && ["BA", "BB", "AY", "AZ", "LEASE_KM_MONTHLY", "LEASE_KM_ANNUAL", "LEASE_KM_TOTAL"].includes(col)) renderContent();
+      if (event?.type === "change" && ["AW", "BA", "BB", "AY", "AZ", "LEASE_KM_MONTHLY", "LEASE_KM_ANNUAL", "LEASE_KM_TOTAL"].includes(col)) renderContent();
     };
     el.oninput = handler;
     el.onchange = handler;
@@ -1095,50 +1104,139 @@ function formatValue(col, v) {
   if (typeof v === "boolean") return v ? "Ja" : "Nein";
   return esc(v);
 }
-// Historisierte Finanzierung: bestehende Fahrzeugwerte bleiben als Basis erhalten.
-// Der Stichtag ist der Monat des Leasingendes (Tag 1-15) bzw. der Folgemonat (Tag 16-31).
+const financingBaseline = "0000-01";
+const financingMonthPattern = /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/;
+const isLeaseFinancing = (kind) => /leasing|mietkauf/i.test(kind);
+const isRentFinancing = (kind) => /kauf|miete/i.test(kind) && !isLeaseFinancing(kind);
+const unknownFinancing = { kind: "", lease: null, rent: null };
+
+function financingMonthKey(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+}
 function financingChangeMonth(dateValue) {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateValue || ""));
-  if (!match) return "";
-  const [_, y, m, d] = match;
-  const date = new Date(Date.UTC(Number(y), Number(m) - 1 + (Number(d) > 15 ? 1 : 0), 1));
-  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+  if (typeof dateValue !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dateValue)) return "";
+  const date = new Date(dateValue + "T00:00:00.000Z");
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== dateValue) return "";
+  date.setUTCMonth(date.getUTCMonth() + (date.getUTCDate() > 15 ? 1 : 0), 1);
+  const month = date.toISOString().slice(0, 7);
+  return financingMonthPattern.test(month) ? month : "";
+}
+function optionalFinancingAmount(value) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const text = String(value).trim().replace(",", ".");
+  return text && Number.isFinite(Number(text)) ? Number(text) : null;
 }
 function financingSnapshot(master) {
-  return { kind: String(master.AW || ""), lease: n(master.BA), rent: n(master.BB) };
+  return {
+    kind: String(master.AW || "").trim(),
+    lease: optionalFinancingAmount(master.BA),
+    rent: optionalFinancingAmount(master.BB),
+  };
 }
-function financingForMonth(v, year, index) {
-  const key = `${year}-${String(index + 1).padStart(2, "0")}`;
-  const periods = Array.isArray(v.financingHistory) ? v.financingHistory : [];
-  let selected = periods.length ? periods[0].values : financingSnapshot(v.master);
-  for (const period of periods) {
-    if (period.from <= key) selected = period.values;
-    else break;
+function financingHistoryInfo(v) {
+  const raw = v.financingHistory;
+  const periods = new Map();
+  let issues = false;
+  if (Array.isArray(raw)) {
+    for (const period of raw) {
+      const from = period?.from;
+      if (typeof from !== "string" || (from !== financingBaseline && !financingMonthPattern.test(from))) {
+        issues = true;
+        continue;
+      }
+      const values = {
+        kind: typeof period.values?.kind === "string" ? period.values.kind.trim() : "",
+        lease: optionalFinancingAmount(period.values?.lease),
+        rent: optionalFinancingAmount(period.values?.rent),
+      };
+      // Bei identischem Monat gilt wie bisher der letzte gespeicherte Eintrag.
+      if (
+        periods.has(from) || !period.values ||
+        (isLeaseFinancing(values.kind) && values.lease === null) ||
+        (isRentFinancing(values.kind) && values.rent === null) ||
+        (!isLeaseFinancing(values.kind) && !isRentFinancing(values.kind) &&
+          (values.kind || values.lease || values.rent))
+      ) issues = true;
+      periods.set(from, values);
+    }
+  } else if (raw != null) {
+    issues = true;
   }
-  return selected || financingSnapshot(v.master);
+  return {
+    periods: [...periods].sort(([a], [b]) => a.localeCompare(b)),
+    hasHistory: Array.isArray(raw) ? raw.length > 0 : raw != null,
+    issues,
+  };
 }
-function financingAmount(v, year, index) {
-  const f = financingForMonth(v, year, index);
-  if (/leasing|mietkauf/i.test(f.kind)) return n(f.lease);
-  if (/kauf|miete/i.test(f.kind)) return n(f.rent);
+function financingForMonth(v, year, index, history = financingHistoryInfo(v)) {
+  const key = `${year}-${String(index + 1).padStart(2, "0")}`;
+  if (!history.hasHistory) return financingSnapshot(v.master);
+  let selected = unknownFinancing;
+  for (const [from, values] of history.periods) {
+    if (from > key) break;
+    selected = values;
+  }
+  return selected;
+}
+function financingAmount(f) {
+  if (isLeaseFinancing(f.kind)) return n(f.lease);
+  if (isRentFinancing(f.kind)) return n(f.rent);
   return n(f.lease) || n(f.rent);
 }
-function ensureFinancingHistory(previous, updated) {
+function takeoverMonth(previous, updated) {
+  if (!isLeaseFinancing(previous.master.AW) || updated.master.AW !== "Kauf") return "";
+  return financingChangeMonth(updated.master.AZ || previous.master.AZ);
+}
+function ensureFinancingHistory(previous, updated, selection) {
   const before = financingSnapshot(previous.master);
   const after = financingSnapshot(updated.master);
-  const oldPeriods = Array.isArray(previous.financingHistory) ? structuredClone(previous.financingHistory) : [];
-  if (JSON.stringify(before) === JSON.stringify(after)) {
-    updated.financingHistory = oldPeriods;
-    return;
+  if (JSON.stringify(before) === JSON.stringify(after) && !selection?.adoptMaster) return;
+
+  const change = takeoverMonth(previous, updated) || selection?.month;
+  if (!financingMonthPattern.test(change || ""))
+    throw new Error("Bitte im Reiter Anschaffung / Finanzierung einen gültigen Monat auswählen.");
+  const oldPeriods = previous.financingHistory;
+  if (oldPeriods != null && !Array.isArray(oldPeriods))
+    throw new Error("Die gespeicherte Finanzierungshistorie hat ein ungültiges Format und muss geprüft werden.");
+  if (oldPeriods?.some((period) => period?.from === change))
+    throw new Error("Für diesen Monat ist bereits eine Finanzierung gespeichert. Bitte einen anderen Gültigkeitsmonat wählen oder den vorhandenen Eintrag gezielt prüfen lassen.");
+
+  // Die bisherigen Stammdaten bilden nur ohne gespeicherte Historie den Altbestand.
+  const baseline = { from: financingBaseline, values: before };
+  updated.financingHistory = [
+    ...(oldPeriods?.length ? oldPeriods : [baseline]),
+    { from: change, values: after },
+  ];
+}
+function renderFinancingHistory(v) {
+  const { periods, issues } = financingHistoryInfo(v);
+  const latest = periods.at(-1)?.[1];
+  const mismatch = latest && JSON.stringify(latest) !== JSON.stringify(financingSnapshot(v.master));
+  const warnings = [
+    issues ? "Die Finanzierungshistorie enthält fehlende, ungültige oder doppelte Angaben. Bitte prüfen Sie die gespeicherten Werte." : "",
+    mismatch ? "Die Stammdaten weichen vom letzten gespeicherten Zeitraum ab. Für die Abrechnung gilt die Finanzierungshistorie." : "",
+  ].filter(Boolean);
+  const amount = (value) => value === null ? "–" : money(value);
+  let html = '<section class="cost-settings"><h3>Finanzierungshistorie</h3>';
+  if (warnings.length) html += warnings.map((text) => `<p class="notice">${text}</p>`).join("");
+  if (periods.length) {
+    html += `<div class="monthly-wrap"><table class="monthly-table"><thead><tr><th>Gültig ab</th><th>Finanzierungsart</th><th>Leasingrate/Monat</th><th>Interne Miete/Monat</th></tr></thead><tbody>${periods.map(([from, f]) => {
+      const label = from === financingBaseline
+        ? "Altbestand"
+        : dashboardPeriodLabel(new Date(from + "-01T00:00:00"));
+      return `<tr><td>${esc(label)}</td><td>${esc(f.kind || "–")}</td><td>${amount(f.lease)}</td><td>${amount(f.rent)}</td></tr>`;
+    }).join("")}</tbody></table></div>`;
+  } else {
+    html += `<p>${issues ? "Es ist kein datierbarer Finanzierungseintrag vorhanden." : "Die Finanzierungswerte stammen aus den Fahrzeug-Stammdaten."}</p>`;
   }
-  const change = financingChangeMonth(updated.master.AZ || previous.master.AZ);
-  if (!change) throw new Error("Für eine Änderung der Finanzierungsart, Leasingrate oder internen Miete muss ein gültiges Leasingende als Stichtag hinterlegt sein.");
-  const periods = oldPeriods.length ? oldPeriods : [{from:"0000-01", values:before}];
-  const existing = periods.findIndex(p => p.from === change);
-  if (existing >= 0) periods[existing].values = after;
-  else periods.push({from:change, values:after});
-  periods.sort((a,b) => a.from.localeCompare(b.from));
-  updated.financingHistory = periods;
+  if (editing && canWrite()) {
+    const takeover = takeoverMonth(v, draft);
+    html += `<div class="field"><label for="financingEffectiveMonth">Änderung gültig ab</label><input id="financingEffectiveMonth" type="month" value="${esc(takeover || financingEdit.month)}" ${takeover ? "disabled" : ""}><small>${takeover ? "Der Monat ergibt sich aus dem Leasingende." : "Dieser Monat gilt beim Speichern einer Änderung der Finanzierungsart oder der Beträge."}</small></div>`;
+    if (mismatch || issues) {
+      html += `<label><input type="checkbox" id="financingAdoptMaster" ${financingEdit.adoptMaster ? "checked" : ""}> Finanzierungswerte aus den Stammdaten ab dem gewählten Monat übernehmen</label>`;
+    }
+  }
+  return html + "</section>";
 }
 function recalc(v, y) {
   const rows = v.monthly[y] || [],
@@ -1146,7 +1244,12 @@ function recalc(v, y) {
   const prevRows = v.monthly[String(Number(y) - 1)] || [];
   let lastKnown =
     n([...prevRows].reverse().find((r) => n(r.BJ) > 0)?.BJ) || n(v.master.BH);
+  const financingVehicle = v === draft ? current() : v;
+  const history = financingHistoryInfo(financingVehicle);
   rows.forEach((r, i) => {
+    const financing = financingForMonth(financingVehicle, y, i, history);
+    const leased = isLeaseFinancing(financing.kind);
+    const rented = isRentFinancing(financing.kind);
     const km = n(r.BJ);
     r.BL = round2(km > 0 ? Math.max(0, km - lastKnown) : 0);
     if (km > 0) lastKnown = km;
@@ -1168,8 +1271,8 @@ function recalc(v, y) {
         : 0;
     const buy = n(v.master.BF) > 0 ? n(v.master.AV) / n(v.master.BF) : 0;
     const fixedBuy = buy + shelf + r.CE + r.CO + n(r.CQ),
-      fixedLease = n(v.master.BA) + shelf + r.CE + r.CO + n(r.CQ),
-      fixedRent = n(financingForMonth(v, y, i).rent) + shelf + r.CE + r.CO + n(r.CQ);
+      fixedLease = n(financing.lease) + shelf + r.CE + r.CO + n(r.CQ),
+      fixedRent = n(financing.rent) + shelf + r.CE + r.CO + n(r.CQ);
     r.DS = round2(fixedBuy);
     r.DT = round2(fixedLease);
     r.DU = round2(fixedRent);
@@ -1177,28 +1280,28 @@ function recalc(v, y) {
       fuel = n(r.BR);
     r.DJ = round2(ownerSame && buy > 0 ? fixedBuy + workshop + fuel : 0);
     r.DK = round2(
-      ownerSame && /leasing|mietkauf/i.test(financingForMonth(v, y, i).kind) ? fixedLease + workshop + fuel : 0,
+      ownerSame && leased ? fixedLease + workshop + fuel : 0,
     );
     r.DL = round2(
-      ownerSame && /kauf|miete/i.test(financingForMonth(v, y, i).kind) ? fixedRent + workshop + fuel : 0,
+      ownerSame && rented ? fixedRent + workshop + fuel : 0,
     );
-    const baseCharge = calcCharge(v, r, y, i);
+    const baseCharge = calcCharge(v, r, y, i, financing);
     r.DW = round2(baseCharge);
     r.DM = round2(!ownerSame ? baseCharge : 0);
     r.DN = round2(
       !ownerSame && buy > 0 ? Math.max(0, fixedBuy - baseCharge) : 0,
     );
     r.DO = round2(
-      !ownerSame && /leasing|mietkauf/i.test(financingForMonth(v, y, i).kind)
+      !ownerSame && leased
         ? Math.max(0, fixedLease - baseCharge)
         : 0,
     );
     r.DP = round2(
-      !ownerSame && /kauf|miete/i.test(financingForMonth(v, y, i).kind)
+      !ownerSame && rented
         ? Math.max(0, fixedRent - baseCharge)
         : 0,
     );
-    const ownerCost = /leasing|mietkauf/i.test(financingForMonth(v, y, i).kind) ? r.DK : /kauf|miete/i.test(financingForMonth(v, y, i).kind) ? r.DL : r.DJ;
+    const ownerCost = leased ? r.DK : rented ? r.DL : r.DJ;
     r.DQ = round2(r.BL > 0 ? ownerCost / r.BL : 0);
     r.DR = round2(r.BL > 0 ? r.DM / r.BL : 0);
   });
@@ -1212,11 +1315,11 @@ function recalc(v, y) {
   if (String(now.getFullYear()) === String(y))
     v.master.AP = rows[now.getMonth()]?.DW || 0;
 }
-function calcCharge(v, r, year, monthIndex) {
+function calcCharge(v, r, year, monthIndex, financing = financingForMonth(v, year, monthIndex)) {
   if ((v.master.AN || "") === (v.master.AO || "")) return 0;
   const s = v.costSettings || costDefaults;
   let base = 0;
-  if (s.financing) base += financingAmount(v, year, monthIndex);
+  if (s.financing) base += financingAmount(financing);
   if (
     s.shelf &&
     String(v.master.AC).toLowerCase() === "ja" &&
@@ -1358,7 +1461,18 @@ function bindCostSettings() {
       }),
   );
 }
+function financingRevision(v) {
+  // Firestore liefert die Schlüssel von Maps nicht zwingend in derselben Reihenfolge.
+  return JSON.stringify(
+    [financingSnapshot(v.master), v.master.AZ || "", v.financingHistory ?? null],
+    (_, value) => value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+      : value,
+  );
+}
 async function saveEdits() {
+  if (savingVehicle) return;
+  savingVehicle = true;
   showLoading("Fahrzeug speichern", "Änderungen werden geprüft und gespeichert …");
   await waitForLoadingPaint();
   try {
@@ -1368,24 +1482,33 @@ async function saveEdits() {
       throw new Error("Es ist kein Bearbeitungsdatensatz vorhanden.");
     const index = vehicles.findIndex((v) => v.id === selectedId);
     if (index < 0) throw new Error("Das Fahrzeug wurde nicht gefunden.");
-    ensureFinancingHistory(vehicles[index], draft);
+    const previous = vehicles[index];
+    const updated = structuredClone(draft);
+    ensureFinancingHistory(previous, updated, financingEdit);
     for (const y of [2025, 2026, 2027, 2028, 2029, 2030])
-      recalc(draft, String(y));
-    draft.displayName =
-      [draft.master.F, draft.master.G].filter(Boolean).join("-") ||
-      draft.master.G ||
-      draft.master.L ||
+      recalc(updated, String(y));
+    updated.displayName =
+      [updated.master.F, updated.master.G].filter(Boolean).join("-") ||
+      updated.master.G ||
+      updated.master.L ||
       "Neues Fahrzeug";
-    draft.ownerDiffers = Boolean(
-      draft.master.AN && draft.master.AO && draft.master.AN !== draft.master.AO,
+    updated.ownerDiffers = Boolean(
+      updated.master.AN && updated.master.AO && updated.master.AN !== updated.master.AO,
     );
     addHistory(
-      draft,
+      updated,
       "Fahrzeugdaten gespeichert",
       `Änderungen im Reiter ${tabs.find((t) => t[0] === activeTab)?.[1] || activeTab}`,
     );
-    vehicles[index] = structuredClone(draft);
-    await persistVehicle(vehicles[index]);
+    const vehicleRef = doc(fleetDb, "vehicles", updated.id);
+    const previousFinancing = financingRevision(previous);
+    await runTransaction(fleetDb, async (transaction) => {
+      const latest = await transaction.get(vehicleRef);
+      if (!latest.exists() || financingRevision(latest.data()) !== previousFinancing)
+        throw new Error("Die Finanzierung wurde seit dem Laden geändert. Bitte Fahrzeugdaten neu laden und die Änderung erneut prüfen.");
+      transaction.set(vehicleRef, cleanForFirestore(updated));
+    });
+    vehicles[index] = updated;
     editing = false;
     draft = null;
     toggleEdit();
@@ -1396,6 +1519,7 @@ async function saveEdits() {
     console.error(err);
     alert("Die Änderungen konnten nicht gespeichert werden: " + err.message);
   } finally {
+    savingVehicle = false;
     hideLoading();
   }
 }
@@ -1475,6 +1599,7 @@ async function addVehicle(e) {
     selectVehicle(v.id);
     editing = true;
     draft = structuredClone(v);
+    financingEdit = { month: financingMonthKey(new Date()), adoptMaster: false };
     toggleEdit();
     renderContent();
   } finally {
