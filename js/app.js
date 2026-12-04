@@ -233,6 +233,7 @@ let baseData,
 
 let loadingVisible = false;
 let savingVehicle = false;
+let financingCorrection = null;
 
 function showLoading(title = "Bitte warten …", message = "Daten werden verarbeitet.", progress = null) {
   const overlay = $("#loadingOverlay");
@@ -333,8 +334,8 @@ async function init() {
     }
   });
 }
-function normalizeVehicles() {
-  vehicles.forEach((v) => {
+function normalizeVehicles(list = vehicles) {
+  list.forEach((v) => {
     v.archived = Boolean(v.archived);
     v.active = v.archived ? false : v.active !== false;
     v.leasingReminderDismissed = Boolean(v.leasingReminderDismissed);
@@ -466,6 +467,7 @@ function bindStatic() {
     renderContent();
   };
   $("#saveBtn").onclick = saveEdits;
+  $("#financingCorrectionForm").onsubmit = submitFinancingCorrection;
   $("#archiveBtn").onclick = archiveVehicle;
   $("#deleteVehicleBtn").onclick = deleteVehicle;
   $("#backupBtn").onclick = downloadBackup;
@@ -596,8 +598,16 @@ function cleanForFirestore(value) {
   }
   return value;
 }
-async function persistVehicle(v) {
-  await setDoc(doc(fleetDb, "vehicles", v.id), cleanForFirestore(v));
+async function persistVehicle(v, creating = false) {
+  const ref = doc(fleetDb, "vehicles", v.id);
+  if (creating) return setDoc(ref, cleanForFirestore(v));
+  const revision = financingRevision(v);
+  await runTransaction(fleetDb, async (transaction) => {
+    const latest = (await transaction.get(ref)).data();
+    if (!latest || financingRevision(latest) !== revision)
+      throw new Error("Die Finanzierung wurde seit dem Laden geändert. Bitte Fahrzeugdaten neu laden.");
+    transaction.set(ref, cleanForFirestore(v));
+  });
 }
 async function persist() {
   for (const v of vehicles) await persistVehicle(v);
@@ -860,6 +870,9 @@ function renderMaster() {
   html += "</div>";
   $("#tabContent").innerHTML = html;
   bindInputs();
+  $$("[data-financing-action]").forEach((button) => {
+    button.onclick = () => openFinancingCorrection(button.dataset.financingAction, Number(button.dataset.index));
+  });
   const effectiveMonth = $("#financingEffectiveMonth");
   if (effectiveMonth) effectiveMonth.oninput = () => { financingEdit.month = effectiveMonth.value; };
   const adoptMaster = $("#financingAdoptMaster");
@@ -1157,7 +1170,8 @@ function financingHistoryInfo(v) {
         (!isLeaseFinancing(values.kind) && !isRentFinancing(values.kind) &&
           (values.kind || values.lease || values.rent))
       ) issues = true;
-      periods.set(from, values);
+      // Normale Fortschreibungen dürfen einen bereits belegten Monat auch über die API nicht ersetzen.
+      if (!periods.has(from) || period.appendOnly !== true) periods.set(from, values);
     }
   } else if (raw != null) {
     issues = true;
@@ -1205,7 +1219,7 @@ function ensureFinancingHistory(previous, updated, selection) {
   const baseline = { from: financingBaseline, values: before };
   updated.financingHistory = [
     ...(oldPeriods?.length ? oldPeriods : [baseline]),
-    { from: change, values: after },
+    { from: change, values: after, appendOnly: true },
   ];
 }
 function renderFinancingHistory(v) {
@@ -1216,16 +1230,20 @@ function renderFinancingHistory(v) {
     issues ? "Die Finanzierungshistorie enthält fehlende, ungültige oder doppelte Angaben. Bitte prüfen Sie die gespeicherten Werte." : "",
     mismatch ? "Die Stammdaten weichen vom letzten gespeicherten Zeitraum ab. Für die Abrechnung gilt die Finanzierungshistorie." : "",
   ].filter(Boolean);
-  const amount = (value) => value === null ? "–" : money(value);
+  const actions = isAdmin() && !editing;
+  const rows = actions && Array.isArray(v.financingHistory)
+    ? v.financingHistory.map((entry, index) => ({ from: entry?.from, values: entry?.values, index }))
+        .sort((a, b) => String(a.from ?? "").localeCompare(String(b.from ?? "")))
+    : periods.map(([from, values]) => ({from, values}));
+  const now = new Date();
+  const effective = financingForMonth(v, now.getFullYear(), now.getMonth());
   let html = '<section class="cost-settings"><h3>Finanzierungshistorie</h3>';
+  html += `<p><strong>Finanzierung im ${esc(dashboardPeriodLabel(now))}</strong> · ${esc(financingValueLabel(effective))}</p>`;
   if (warnings.length) html += warnings.map((text) => `<p class="notice">${text}</p>`).join("");
-  if (periods.length) {
-    html += `<div class="monthly-wrap"><table class="monthly-table"><thead><tr><th>Gültig ab</th><th>Finanzierungsart</th><th>Leasingrate/Monat</th><th>Interne Miete/Monat</th></tr></thead><tbody>${periods.map(([from, f]) => {
-      const label = from === financingBaseline
-        ? "Altbestand"
-        : dashboardPeriodLabel(new Date(from + "-01T00:00:00"));
-      return `<tr><td>${esc(label)}</td><td>${esc(f.kind || "–")}</td><td>${amount(f.lease)}</td><td>${amount(f.rent)}</td></tr>`;
-    }).join("")}</tbody></table></div>`;
+  if (rows.length) {
+    html += `<div class="monthly-wrap"><table class="monthly-table"><thead><tr><th>Gültig ab</th><th>Finanzierungsart</th><th>Leasingrate/Monat netto</th><th>Interne Miete/Monat netto</th>${actions ? "<th>Aktionen</th>" : ""}</tr></thead><tbody>${rows.map(({from, values, index}) =>
+      `<tr><td>${esc(financingDateLabel(from))}</td><td>${esc(values?.kind || "–")}</td><td>${esc(financingAmountLabel(values?.lease))}</td><td>${esc(financingAmountLabel(values?.rent))}</td>${actions ? `<td><button type="button" class="link-btn" data-financing-action="edit" data-index="${index}">Bearbeiten</button> <button type="button" class="link-btn" data-financing-action="delete" data-index="${index}">Löschen</button></td>` : ""}</tr>`,
+    ).join("")}</tbody></table></div>`;
   } else {
     html += `<p>${issues ? "Es ist kein datierbarer Finanzierungseintrag vorhanden." : "Die Finanzierungswerte stammen aus den Fahrzeug-Stammdaten."}</p>`;
   }
@@ -1237,6 +1255,147 @@ function renderFinancingHistory(v) {
     }
   }
   return html + "</section>";
+}
+function financingDateLabel(from) {
+  if (from === financingBaseline) return "Altbestand";
+  if (typeof from === "string" && financingMonthPattern.test(from))
+    return dashboardPeriodLabel(new Date(from + "-01T00:00:00"));
+  return `Ungültiger Monat (${from ?? "fehlt"})`;
+}
+function financingAmountLabel(value) {
+  const amount = optionalFinancingAmount(value);
+  return amount === null ? "–" : money(amount);
+}
+function financingValueLabel(values) {
+  return `${values?.kind || "Keine Finanzierungsart"} · Leasingrate ${financingAmountLabel(values?.lease)} · Interne Miete ${financingAmountLabel(values?.rent)}`;
+}
+function financingEntryLabel(entry) {
+  return `${financingDateLabel(entry?.from)} · ${financingValueLabel(entry?.values)}`;
+}
+function openFinancingCorrection(action, index) {
+  const vehicle = current();
+  if (!isAdmin() || editing || savingVehicle || !["edit", "delete"].includes(action)) return;
+  if (!Array.isArray(vehicle?.financingHistory) || !Object.hasOwn(vehicle.financingHistory, index)) return;
+  const entry = vehicle.financingHistory[index];
+  const baseline = entry?.from === financingBaseline;
+  const deleting = action === "delete";
+  const values = entry?.values;
+  const kindOptions = [...new Set([...dropdowns.AW, "Mietkauf", "Leasing", values?.kind].filter(Boolean))];
+  financingCorrection = {
+    action, index, vehicleId: vehicle.id, revision: financingRevision(vehicle),
+    uid: currentUser.uid,
+  };
+  $("#financingCorrectionTitle").textContent = deleting ? "Finanzierungseintrag löschen" : "Finanzierungseintrag bearbeiten";
+  $("#financingCorrectionSummary").textContent = `${vehicle.displayName} · ${financingEntryLabel(entry)}`;
+  $("#financingCorrectionFallback").textContent = deleting && vehicle.financingHistory.length === 1
+    ? `Anschließend gelten die Fahrzeug-Stammdaten: ${financingValueLabel(financingSnapshot(vehicle.master))}.`
+    : deleting ? "Anschließend gilt in den betroffenen Monaten der vorhergehende gültige Eintrag. Liegt keiner vor, wird für diese Monate kein Finanzierungsbetrag angesetzt." : "";
+  $("#financingCorrectionFields").innerHTML = deleting ? "" : `
+    ${baseline ? '<p>Der Altbestand gilt vor dem ersten datierten Eintrag. Hier können seine Werte korrigiert werden.</p>' : `<label>Gültig ab<input name="from" type="month" value="${esc(typeof entry?.from === "string" && financingMonthPattern.test(entry.from) ? entry.from : "")}" required></label>`}
+    <label>Finanzierungsart<select name="kind"><option value="">Keine Finanzierungsart</option>${kindOptions.map((kind) =>
+      `<option value="${esc(kind)}" ${kind === values?.kind ? "selected" : ""}>${esc(kind)}</option>`,
+    ).join("")}</select></label>
+    <label>Leasingrate netto pro Monat<input name="lease" type="number" step="0.01" value="${esc(optionalFinancingAmount(values?.lease) ?? "")}"></label>
+    <label>Interne Miete netto pro Monat<input name="rent" type="number" step="0.01" value="${esc(optionalFinancingAmount(values?.rent) ?? "")}"></label>`;
+  $("#financingCorrectionReason").value = "";
+  $("#financingCorrectionError").textContent = "";
+  $("#financingCorrectionSubmit").textContent = deleting ? "Eintrag endgültig löschen" : "Korrektur speichern";
+  openModal("financingCorrectionModal");
+}
+function correctedFinancingHistory(history, correction, fields) {
+  const { action, index } = correction;
+  const before = history[index];
+  const reason = String(fields.get("reason") ?? "").trim();
+  if (!reason || reason.length > 300) throw new Error("Bitte eine Begründung mit höchstens 300 Zeichen eingeben.");
+  const periods = history.slice();
+  if (action === "delete") {
+    periods.splice(index, 1);
+    return {periods, before, after: null, reason};
+  }
+  const from = before?.from === financingBaseline ? financingBaseline : String(fields.get("from") ?? "");
+  if (from !== financingBaseline && !financingMonthPattern.test(from))
+    throw new Error("Bitte einen gültigen Monat und ein gültiges Jahr eingeben.");
+  if (history.some((entry, i) => i !== index && entry?.from === from))
+    throw new Error("Für diesen Gültigkeitsmonat ist bereits ein anderer Eintrag gespeichert.");
+  const kind = String(fields.get("kind") ?? "").trim();
+  if (![...dropdowns.AW, "Mietkauf", "Leasing", "", before?.values?.kind].includes(kind))
+    throw new Error("Bitte eine gültige Finanzierungsart auswählen.");
+  const amounts = Object.fromEntries(["lease", "rent"].map((key) => {
+    const raw = String(fields.get(key) ?? "").trim();
+    const amount = optionalFinancingAmount(raw);
+    if (raw && (amount === null || !/^[+-]?\d+(?:[.,]\d{1,2})?$/.test(raw)))
+      throw new Error("Bitte gültige Monatsbeträge mit höchstens zwei Nachkommastellen eingeben.");
+    return [key, amount];
+  }));
+  if (!kind && (amounts.lease || amounts.rent))
+    throw new Error("Bitte zu den erfassten Beträgen eine Finanzierungsart auswählen.");
+  const after = {...before, from, values: {...before?.values, kind, ...amounts}};
+  if (financingRevision({master:{},financingHistory:[before]}) === financingRevision({master:{},financingHistory:[after]}))
+    throw new Error("Es wurden keine Finanzierungswerte geändert.");
+  periods[index] = after;
+  return {periods, before, after, reason};
+}
+async function applyFinancingCorrection(correction, fields) {
+  if (!isAdmin() || currentUser.uid !== correction.uid || editing ||
+      selectedId !== correction.vehicleId || !["edit", "delete"].includes(correction.action))
+    throw new Error("Diese Aktion ist nur für Administratoren in der geöffneten Fahrzeugkartei verfügbar.");
+  const ref = doc(fleetDb, "vehicles", correction.vehicleId);
+  const profileRef = doc(fleetDb, "users", correction.uid);
+  return runTransaction(fleetDb, async (transaction) => {
+    const profile = (await transaction.get(profileRef)).data();
+    if (profile?.role !== "admin" || profile.active !== true)
+      throw new Error("Für diese Korrektur ist eine aktive Administratorrolle erforderlich.");
+    const latest = (await transaction.get(ref)).data();
+    if (!latest || financingRevision(latest) !== correction.revision)
+      throw new Error("Die Finanzierung wurde seit dem Öffnen geändert. Bitte Fahrzeugdaten neu laden und den Eintrag erneut prüfen.");
+    if (!Array.isArray(latest.financingHistory) || !Object.hasOwn(latest.financingHistory, correction.index))
+      throw new Error("Der ausgewählte Eintrag ist nicht mehr vorhanden.");
+    const { periods, before, after, reason } = correctedFinancingHistory(latest.financingHistory, correction, fields);
+    const deleting = correction.action === "delete";
+    const audit = {
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      user: currentUser.email || correction.uid,
+      action: deleting ? "Finanzierungseintrag gelöscht" : "Finanzierungseintrag korrigiert",
+      details: `Vorher: ${financingEntryLabel(before)}. Nachher: ${deleting ? "Eintrag gelöscht" : financingEntryLabel(after)}. Begründung: ${reason}. Ursprungsdaten: ${JSON.stringify(before)}. Neue Daten: ${JSON.stringify(after)}.`,
+    };
+    const updated = {...latest, id: correction.vehicleId, financingHistory: periods, history: [audit, ...(latest.history || [])]};
+    // Die Transaktion berechnet aus dem neuesten Fahrzeugstand, auch nach einer Wiederholung.
+    normalizeVehicles([updated]);
+    for (const year of Object.keys(updated.monthly)) recalc(updated, year);
+    const changes = { financingHistory: periods, history: updated.history, monthly: updated.monthly };
+    if (updated.master.AP !== undefined) changes["master.AP"] = updated.master.AP;
+    transaction.update(ref, cleanForFirestore(changes));
+    return updated;
+  });
+}
+async function submitFinancingCorrection(event) {
+  event.preventDefault();
+  if (!financingCorrection || savingVehicle) return;
+  const correction = financingCorrection;
+  const fields = new FormData(event.currentTarget);
+  const error = $("#financingCorrectionError");
+  const submit = $("#financingCorrectionSubmit");
+  savingVehicle = true;
+  submit.disabled = true;
+  error.textContent = "";
+  try {
+    const updated = await applyFinancingCorrection(correction, fields);
+    const index = vehicles.findIndex((vehicle) => vehicle.id === correction.vehicleId);
+    if (index >= 0) vehicles[index] = updated;
+    financingCorrection = null;
+    closeModal("financingCorrectionModal");
+    renderList();
+    if (selectedId === correction.vehicleId) {
+      renderHeader();
+      renderContent();
+    }
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    savingVehicle = false;
+    submit.disabled = false;
+  }
 }
 function recalc(v, y) {
   const rows = v.monthly[y] || [],
@@ -1593,7 +1752,7 @@ async function addVehicle(e) {
   showLoading("Fahrzeug anlegen", "Neuer Fahrzeugdatensatz wird gespeichert …");
   try {
     vehicles.unshift(v);
-    await persistVehicle(v);
+    await persistVehicle(v, true);
     closeModal("vehicleModal");
     e.target.reset();
     selectVehicle(v.id);
@@ -2700,6 +2859,10 @@ function openModal(id) {
   $("#" + id).classList.remove("hidden");
 }
 function closeModal(id) {
+  if (id === "financingCorrectionModal") {
+    if (financingCorrection && savingVehicle) return;
+    financingCorrection = null;
+  }
   $("#" + id).classList.add("hidden");
 }
 
