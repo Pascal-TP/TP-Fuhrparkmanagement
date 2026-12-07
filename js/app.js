@@ -955,10 +955,8 @@ function renderAnnualMonthly() {
     const calc = !isTaxMonthly && calculatedCols.has(col);
     const label = isTaxMonthly ? "Steuer pro Monat (€)" : (headers[col] || col);
     html += `<tr class="${calc ? "calculated-row" : ""}"><td>${esc(label)}${calc ? " · berechnet" : ""}</td>`;
-    let sum = 0;
     rows.forEach((r, i) => {
       const value = isTaxMonthly ? r.taxMonthly : r[col];
-      sum += n(value);
       const lock = calc || (hasAnnual && (isTaxMonthly || ["BY", "BZ", "CB"].includes(col)));
       if (isTaxMonthly) {
         html += `<td>${editing ? `<input type="number" step="0.01" data-tax-month="${i}" value="${value === "" || value === null || value === undefined ? "" : esc(round2(value))}" ${lock ? "disabled" : ""}>` : money(r.CO)}</td>`;
@@ -966,8 +964,7 @@ function renderAnnualMonthly() {
         html += `<td>${editing ? monthlyInput(col, value, i, lock) : displayMonthly(col, value)}</td>`;
       }
     });
-    const annualSum = isTaxMonthly && hasAnnual ? n(annual.taxAnnual) : sum;
-    html += `<td>${money(annualSum)}</td></tr>`;
+    html += annualCell(col, v, rows) + "</tr>";
   }
   html += "</tbody></table></div></div>";
   $("#tabContent").innerHTML = html;
@@ -979,6 +976,7 @@ function renderAnnualMonthly() {
       if (!row) return;
       row.taxMonthly = el.value === "" ? "" : round2(el.value);
       recalc(v, year);
+      refreshAnnualDisplay(v);
     };
     el.oninput = handler;
     el.onchange = () => {
@@ -997,6 +995,7 @@ function renderAnnualMonthly() {
     inp.oninput = () => {
       annual[annualKey] = inp.value === "" ? 0 : round2(inp.value);
       recalc(v, year);
+      refreshAnnualDisplay(v);
     };
     inp.onchange = updateAnnual;
   }
@@ -1033,6 +1032,7 @@ function bindInputs() {
       if (!row || !col) return;
       row[col] = el.value;
       recalc(draft, year);
+      refreshAnnualDisplay(draft);
     };
     el.oninput = handler;
     el.onchange = handler;
@@ -1397,12 +1397,14 @@ async function submitFinancingCorrection(event) {
     submit.disabled = false;
   }
 }
+function previousYearKm(v, y) {
+  const rows = v.monthly[String(Number(y) - 1)] || [];
+  return n([...rows].reverse().find((r) => n(r.BJ) > 0)?.BJ);
+}
 function recalc(v, y) {
   const rows = v.monthly[y] || [],
     annual = v.annual?.[y] || { insuranceAnnual: 0, taxAnnual: 0 };
-  const prevRows = v.monthly[String(Number(y) - 1)] || [];
-  let lastKnown =
-    n([...prevRows].reverse().find((r) => n(r.BJ) > 0)?.BJ) || n(v.master.BH);
+  let lastKnown = previousYearKm(v, y) || n(v.master.BH);
   const financingVehicle = v === draft ? current() : v;
   const history = financingHistoryInfo(financingVehicle);
   rows.forEach((r, i) => {
@@ -1492,16 +1494,133 @@ function calcCharge(v, r, year, monthIndex, financing = financingForMonth(v, yea
   if (s.fuel) base += n(r.BR);
   return round2(base * (1 + n(r.DV) / 100));
 }
+const annualSumCols = new Set([
+  "BO", "BR", "BY", "BZ", "CB", "CQ", "CU", "CY", "DC", "DG",
+  "DJ", "DK", "DL", "DM", "DN", "DO", "DP", "DS", "DT", "DU", "DW",
+]);
+
+function recordedNumber(value) {
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  if (String(value).trim() === "") return null;
+  const amount = Number(String(value).replace(",", "."));
+  return Number.isFinite(amount) ? amount : null;
+}
+
+function sumRecorded(rows, col) {
+  const values = rows.map((row) => recordedNumber(row[col])).filter((value) => value !== null);
+  return values.length ? values.reduce((sum, value) => sum + value, 0) : null;
+}
+
+function lastRecorded(rows, col) {
+  return [...rows].reverse().find((row) => recordedNumber(row[col]) !== null);
+}
+
+function hasMileageBaseline(v, y) {
+  const takeoverKm = recordedNumber(v.master.BH);
+  const takeoverDate = String(v.master.BI ?? "");
+  return previousYearKm(v, y) > 0 ||
+    (takeoverKm !== null && takeoverKm >= 0 &&
+      (!/^\d{4}-\d{2}-\d{2}$/.test(takeoverDate) || takeoverDate.slice(0, 4) <= y));
+}
+
+function mileageNotice(v) {
+  return hasMileageBaseline(v, year) ? "" :
+    '<div class="notice"><strong>Hinweis zur Jahreslaufleistung</strong><br>Für das ausgewählte Jahr liegt kein Anfangskilometerstand vor. Die berechnete Jahreslaufleistung kann daher vom tatsächlich gefahrenen Kilometerumfang abweichen. Dies kann sich auch auf laufleistungsabhängige Auswertungen, insbesondere die Kosten pro Kilometer und Verbrauchswerte, auswirken.</div>';
+}
+
+function annualFuelRatio(rows, col, factor) {
+  let total = 0;
+  let km = 0;
+  let intervalStart = 0;
+  rows.forEach((row, index) => {
+    if (n(row.BJ) <= 0) return;
+    // Eine Ablesung kann mehrere Monate seit der letzten Ablesung abdecken.
+    const values = rows.slice(intervalStart, index + 1).map((month) => recordedNumber(month[col]));
+    if (values.every((value) => value !== null)) {
+      total += values.reduce((sum, value) => sum + value, 0);
+      km += n(row.BL);
+    }
+    intervalStart = index + 1;
+  });
+  return km > 0 ? total / km * factor : null;
+}
+
+function annualMileage(rows) {
+  return lastRecorded(rows, "BJ") ? sumRecorded(rows, "BL") : null;
+}
+
+function ownerCosts(rows, includeDifferentUser = true) {
+  return rows.reduce((sum, row) => sum + n(row.DJ) + n(row.DK) + n(row.DL) +
+    (includeDifferentUser ? n(row.DN) + n(row.DO) + n(row.DP) : 0), 0);
+}
+
+function annualValue(col, v, rows) {
+  switch (col) {
+    case "BH":
+    case "BI": {
+      const takeover = recordedNumber(v.master.BH) !== null ? v.master : lastRecorded(rows, "BH");
+      return col === "BH" ? recordedNumber(takeover?.BH) : takeover?.BI;
+    }
+    case "BJ": return recordedNumber(lastRecorded(rows, "BJ")?.BJ);
+    case "BK": return lastRecorded(rows, "BJ")?.BK;
+    case "BL": return annualMileage(rows);
+    case "BP": return annualFuelRatio(rows, "BO", 100);
+    case "BQ": return annualFuelRatio(rows, "BR", 1);
+    case "BV": return [...rows].reverse().find((row) => /^\d{4}-\d{2}-\d{2}$/.test(row.BV))?.BV;
+    case "CA":
+    case "CC": return recordedNumber(lastRecorded(rows, col)?.[col]);
+    case "CE": {
+      const amount = n(v.annual?.[year]?.insuranceAnnual);
+      return amount > 0 ? amount : sumRecorded(rows.filter((row) =>
+        ["BY", "BZ", "CB"].some((key) => recordedNumber(row[key]) !== null)), "CE");
+    }
+    case "taxMonthly": {
+      const amount = n(v.annual?.[year]?.taxAnnual);
+      return amount > 0 ? amount : sumRecorded(rows, col);
+    }
+    case "DH": return sumRecorded(rows.filter((row) =>
+      ["CU", "CY", "DC", "DG"].some((key) => recordedNumber(row[key]) !== null)), col);
+    case "DQ":
+    case "DR": {
+      const km = annualMileage(rows);
+      return km > 0 ? (col === "DQ" ? ownerCosts(rows, false) : sumRecorded(rows, "DM")) / km : null;
+    }
+    default: return annualSumCols.has(col) ? sumRecorded(rows, col) : null;
+  }
+}
+
+function displayAnnual(col, v, rows) {
+  const value = annualValue(col, v, rows);
+  if (dateCols.has(col)) {
+    return /^\d{4}-\d{2}-\d{2}$/.test(value) ? formatValue(col, value) : "–";
+  }
+  if (!Number.isFinite(value)) return "–";
+  return moneyCols.has(col) || col === "taxMonthly" ? money(value) : num(value);
+}
+
+function annualCell(col, v, rows) {
+  return `<td data-annual-col="${col}">${displayAnnual(col, v, rows)}</td>`;
+}
+
+function refreshAnnualDisplay(v) {
+  const rows = v.monthly[year];
+  $$("[data-annual-col]").forEach((cell) => {
+    cell.textContent = displayAnnual(cell.dataset.annualCol, v, rows);
+  });
+  const notice = $("#mileageNotice");
+  if (notice) notice.innerHTML = mileageNotice(v);
+  const summary = $("#annualCostSummary");
+  if (summary) summary.innerHTML = costSummary(rows);
+}
+
 function renderMonthly() {
   const v = working();
   recalc(v, year);
   const rows = v.monthly[year];
   if (activeTab === "wartung") return renderWorkshopMonthly(v, rows);
-  const cols =
-    activeTab === "verbrauch"
-      ? sections[activeTab].filter((c) => c !== "BS")
-      : sections[activeTab];
+  const cols = sections[activeTab].filter((col) => col !== "BM" && col !== "BS");
   let html = '<div class="content-panel">';
+  if (activeTab === "laufleistung") html += `<div id="mileageNotice">${mileageNotice(v)}</div>`;
   if (activeTab === "kosten") {
     html += costSettings(v);
     const diff = (v.master.AN || "") !== (v.master.AO || "");
@@ -1514,15 +1633,13 @@ function renderMonthly() {
   for (const col of cols) {
     const calc = calculatedCols.has(col);
     html += `<tr class="${calc ? "calculated-row" : ""}"><td>${esc(headers[col] || col)}${calc ? " · berechnet" : ""}</td>`;
-    let sum = 0;
     rows.forEach((r, i) => {
-      sum += n(r[col]);
       html += `<td>${editing ? monthlyInput(col, r[col], i, calc) : displayMonthly(col, r[col])}</td>`;
     });
-    html += `<td>${moneyCols.has(col) ? money(sum) : num(sum)}</td></tr>`;
+    html += annualCell(col, v, rows) + "</tr>";
   }
   html += "</tbody></table></div>";
-  if (activeTab === "kosten") html += costSummary(v, rows);
+  if (activeTab === "kosten") html += `<div id="annualCostSummary">${costSummary(rows)}</div>`;
   html += "</div>";
   $("#tabContent").innerHTML = html;
   bindInputs();
@@ -1540,26 +1657,24 @@ function renderWorkshopMonthly(v, rows) {
     '<div class="content-panel"><div class="monthly-wrap"><table class="monthly-table workshop-table"><thead><tr><th>Werkstattbesuch / Feld</th>' +
     rows.map((r) => `<th>${r.monthName}</th>`).join("") +
     "<th>Jahr</th></tr></thead><tbody>";
-  html += workshopRow("CQ", "Wartungs-/Servicevertrag €/Monat", rows, false);
+  html += workshopRow(v, "CQ", "Wartungs-/Servicevertrag €/Monat", rows, false);
   groups.forEach((g, idx) => {
     html += `<tr class="workshop-divider"><td colspan="14">Werkstattbesuch ${idx + 1}</td></tr>`;
-    html += workshopRow(g[0], "Name der Werkstatt", rows, false);
-    html += workshopRow(g[1], "Kurzbeschreibung", rows, false);
-    html += workshopRow(g[2], "Kosten netto (€)", rows, false);
+    html += workshopRow(v, g[0], "Name der Werkstatt", rows, false);
+    html += workshopRow(v, g[1], "Kurzbeschreibung", rows, false);
+    html += workshopRow(v, g[2], "Kosten netto (€)", rows, false);
   });
-  html += workshopRow("DH", "Werkstattkosten gesamt (€)", rows, true);
+  html += workshopRow(v, "DH", "Werkstattkosten gesamt (€)", rows, true);
   html += "</tbody></table></div></div>";
   $("#tabContent").innerHTML = html;
   bindInputs();
 }
-function workshopRow(col, label, rows, calc) {
-  let sum = 0,
-    html = `<tr class="${calc ? "calculated-row" : ""}"><td>${esc(label)}${calc ? " · berechnet" : ""}</td>`;
+function workshopRow(v, col, label, rows, calc) {
+  let html = `<tr class="${calc ? "calculated-row" : ""}"><td>${esc(label)}${calc ? " · berechnet" : ""}</td>`;
   rows.forEach((r, i) => {
-    sum += n(r[col]);
     html += `<td>${editing ? monthlyInput(col, r[col], i, calc) : displayMonthly(col, r[col])}</td>`;
   });
-  return html + `<td>${moneyCols.has(col) ? money(sum) : num(sum)}</td></tr>`;
+  return html + annualCell(col, v, rows) + "</tr>";
 }
 function monthlyInput(col, val, i, disabled) {
   if (dropdowns[col])
@@ -1596,16 +1711,20 @@ function costSettings(v) {
     )
     .join("")}</div></div>`;
 }
-function costSummary(v, rows) {
-  const charges = rows.map((r) => n(r.DW)),
-    km = rows.reduce((a, r) => a + n(r.BL), 0),
-    ownerCosts = rows.reduce(
-      (a, r) => a + n(r.DJ) + n(r.DK) + n(r.DL) + n(r.DN) + n(r.DO) + n(r.DP),
-      0,
-    ),
-    userCosts = rows.reduce((a, r) => a + n(r.DM), 0),
-    avg = km ? (ownerCosts + userCosts) / km : 0;
-  return `<div class="summary-box"><div>Interne Verrechnung ${year}<strong>${money(charges.reduce((a, b) => a + b, 0))}</strong></div><div>Kosten Eigentümer / km<strong>${km ? money(ownerCosts / km) : money(0)}</strong></div><div>Gesamtlaufleistung<strong>${num(km)} km</strong></div><div>Durchschnittliche Gesamtkosten / Jahr / km<strong>${money(avg)}</strong></div><div>Kosten Nutzer / km<strong>${km ? money(userCosts / km) : money(0)}</strong></div></div>`;
+function costSummary(rows) {
+  const km = annualMileage(rows);
+  const owner = ownerCosts(rows);
+  const user = sumRecorded(rows, "DM") ?? 0;
+  const perKm = (amount) => km > 0 ? money(amount / km) : "–";
+  return `<div class="summary-box">
+    <div>Interne Verrechnung ${year}<strong>${money(sumRecorded(rows, "DW") ?? 0)}</strong></div>
+    <div>Gesamtlaufleistung<strong>${km === null ? "–" : `${num(km)} km`}</strong></div>
+    <div>Gesamtkosten Eigentümer<strong>${money(owner)}</strong></div>
+    <div>Gesamtkosten Nutzer<strong>${money(user)}</strong></div>
+    <div>Kosten Eigentümer / km<strong>${perKm(owner)}</strong></div>
+    <div>Kosten Nutzer / km<strong>${perKm(user)}</strong></div>
+    <div>Durchschnittliche Gesamtkosten / Jahr / km<strong>${perKm(owner + user)}</strong></div>
+  </div>`;
 }
 function bindCostSettings() {
   $$("[data-cost]").forEach(
