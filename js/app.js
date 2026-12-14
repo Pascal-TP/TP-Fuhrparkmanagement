@@ -203,7 +203,9 @@ const num = (v) => {
     : v || "–";
 };
 const isoToday = () => new Date().toISOString().slice(0, 10);
+const standardInsuranceTaxRate = 19;
 const defaultSettings = {
+  insuranceTaxRates: [],
   remindFirstAid: true,
   firstAidDays: 30,
   remindHu: true,
@@ -559,11 +561,14 @@ async function loadCloudData() {
   updateLoading(`${vehicles.length} Fahrzeuge geladen. Einstellungen werden geprüft …`);
   const settingsSnap = await getDoc(doc(fleetDb, "settings", "general"));
   const localSettings = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
-  settings = {
-    ...defaultSettings,
-    ...localSettings,
-    ...(settingsSnap.exists() ? settingsSnap.data() : {}),
-  };
+  const cloudSettings = settingsSnap.exists() ? settingsSnap.data() : {};
+  settings = { ...defaultSettings, ...localSettings, ...cloudSettings };
+  try {
+    settings.insuranceTaxRates = normalizeInsuranceTaxRates(cloudSettings.insuranceTaxRates);
+  } catch (error) {
+    console.warn("Ungültige Versicherungssteuer in den Einstellungen.", error);
+    settings.insuranceTaxRates = [];
+  }
   if (!settingsSnap.exists() && isAdmin())
     await setDoc(doc(fleetDb, "settings", "general"), settings, {
       merge: true,
@@ -923,6 +928,77 @@ function chargeBreakdown(v) {
     surcharge = n(r.DV);
   return `<div class="charge-breakdown wide"><h3>Zusammensetzung aktueller Verrechnungsbetrag (${r.monthName} ${y})</h3>${items.map(([l, v]) => `<div><span>${esc(l)}</span><strong>${money(v)}</strong></div>`).join("")}<div><span>Zwischensumme</span><strong>${money(subtotal)}</strong></div>${surcharge ? `<div><span>Aufschlag (${num(surcharge)} %)</span><strong>${money((subtotal * surcharge) / 100)}</strong></div>` : ""}<div class="charge-total"><span>Interner Verrechnungsbetrag</span><strong>${money(r.DW)}</strong></div></div>`;
 }
+const insurancePremiumCols = ["BY", "BZ", "CB"];
+function insuranceTaxRateForYear(selectedYear, rates = settings.insuranceTaxRates) {
+  let rate = standardInsuranceTaxRate;
+  for (const entry of rates) {
+    if (entry.year > Number(selectedYear)) break;
+    rate = entry.rate;
+  }
+  return rate;
+}
+
+function insuranceTaxFactorForYear(selectedYear) {
+  return 1 + insuranceTaxRateForYear(selectedYear) / 100;
+}
+
+const hasMonthlyInsurance = (rows) =>
+  rows.some((r) => insurancePremiumCols.reduce((sum, col) => sum + n(r[col]), 0) > 0);
+
+function insurancePair(value, label, inputData = "", disabled = false) {
+  const net = recordedNumber(value);
+  const gross = net === null ? null : round2(net * insuranceTaxFactorForYear(year));
+  return `<div class="insurance-pair">${[["net", "Netto", net], ["gross", "Brutto", gross]].map(
+    ([side, caption, amount]) => inputData
+      ? `<input type="text" inputmode="decimal" size="8" ${inputData} data-insurance-side="${side}"
+          aria-label="${esc(label)} ${caption}" value="${amount === null ? "" : num(round2(amount))}" ${disabled ? "disabled" : ""}>`
+      : `<span aria-label="${esc(label)} ${caption}">${amount === null ? "–" : num(round2(amount))}</span>`,
+  ).join("")}</div>`;
+}
+
+function bindInsuranceInputs(v, annual, rows) {
+  if (!editing || !canWrite()) return;
+  const factor = insuranceTaxFactorForYear(year);
+  $$("[data-insurance-side]").forEach((input) => {
+    input.onblur = () => {
+      if (input.disabled || input.value === input.defaultValue) return;
+      const text = input.value.trim();
+      // Accept German decimal and grouping separators as well as a decimal point.
+      const normalized = /^-?\d{1,3}(?:\.\d{3})+(?:,\d+)?$/.test(text)
+        ? text.replaceAll(".", "").replace(",", ".")
+        : text.replace(",", ".");
+      const parsed = Number(normalized);
+      if (text && (!/^-?(?:\d+|\d*\.\d+)$/.test(normalized) || !Number.isFinite(parsed))) {
+        input.value = input.defaultValue;
+        return;
+      }
+      const entered = text ? round2(parsed) : "";
+      const fromGross = input.dataset.insuranceSide === "gross";
+      const net = fromGross && text ? round2(entered / factor) : entered;
+      const gross = fromGross || !text ? entered : round2(net * factor);
+      const { insuranceMonth, insuranceCol } = input.dataset;
+      if (insuranceMonth === undefined) annual.insuranceAnnual = net;
+      else rows[Number(insuranceMonth)][insuranceCol] = net;
+      input.parentElement.querySelectorAll("input").forEach((field) => {
+        const amount = field.dataset.insuranceSide === "gross" ? gross : net;
+        field.defaultValue = field.value = amount === "" ? "" : num(amount);
+      });
+      recalc(v, year);
+      $$("[data-insurance-total]").forEach((cell, index) => {
+        cell.innerHTML = insurancePair(rows[index].CE, cell.dataset.insuranceTotal);
+      });
+      refreshAnnualDisplay(v);
+      applyMutualLocks();
+    };
+  });
+}
+
+function insuranceHint(hasMonthly, hasAnnual) {
+  if (hasMonthly) return "Jahresbeitrag gesperrt, da monatliche Werte vorhanden sind.";
+  if (hasAnnual) return "Die monatlichen Beitragsfelder dieses Jahres sind gesperrt.";
+  return "Alternativ kann der Betrag monatlich erfasst werden.";
+}
+
 function renderAnnualMonthly() {
   const v = working();
   recalc(v, year);
@@ -932,23 +1008,32 @@ function renderAnnualMonthly() {
       v.annual[year] || (v.annual[year] = { insuranceAnnual: 0, taxAnnual: 0 });
   const annualKey = isInsurance ? "insuranceAnnual" : "taxAnnual",
     annualLabel = isInsurance
-      ? "Versicherungsbeitrag pro Jahr (€)"
+      ? "Versicherungsbeitrag pro Jahr"
       : "Steuer pro Jahr (€)",
     monthlyCols = isInsurance
       ? sections.versicherung.filter((c) => c !== "CD")
       : ["taxMonthly"];
   const hasMonthly = isInsurance
-      ? rows.some((r) => n(r.BY) + n(r.BZ) + n(r.CB) > 0)
+      ? hasMonthlyInsurance(rows)
       : rows.some((r) => n(r.taxMonthly) > 0),
     hasAnnual = n(annual[annualKey]) > 0;
 
-  const hint = hasMonthly
-    ? `${isInsurance ? "Jahresbeitrag" : "Jahressteuer"} gesperrt, da monatliche Werte vorhanden sind.`
+  const hint = isInsurance ? insuranceHint(hasMonthly, hasAnnual) : hasMonthly
+    ? "Jahressteuer gesperrt, da monatliche Werte vorhanden sind."
     : hasAnnual
-      ? `Alle monatlichen ${isInsurance ? "Versicherungsfelder" : "Steuerfelder"} dieses Jahres sind gesperrt.`
-      : `Alternativ kann der Betrag monatlich erfasst werden.`;
+      ? "Alle monatlichen Steuerfelder dieses Jahres sind gesperrt."
+      : "Alternativ kann der Betrag monatlich erfasst werden.";
 
-  let html = `<div class="content-panel"><div class="annual-entry ${hasMonthly ? "locked" : ""}"><label>${annualLabel}</label>${editing ? `<input id="annualValue" type="number" step="0.01" value="${round2(annual[annualKey])}" ${hasMonthly ? "disabled" : ""}>` : `<strong>${money(annual[annualKey])}</strong>`}<small>${hint}</small></div><div class="monthly-wrap"><table class="monthly-table"><thead><tr><th>Feld</th>${rows.map((r) => `<th>${r.monthName}</th>`).join("")}<th>Jahr</th></tr></thead><tbody>`;
+  const insuranceHeader = '<div class="insurance-pair insurance-captions"><span>Netto</span><span>Brutto</span></div>';
+  const insuranceEditing = editing && canWrite();
+  const annualFields = isInsurance
+    ? `<div class="insurance-pair"><label>Versicherungsbeitrag pro Jahr netto (€)</label><label>Versicherungsbeitrag pro Jahr brutto (€)</label></div>
+        ${insurancePair(annual.insuranceAnnual, annualLabel, insuranceEditing ? "data-insurance-annual" : "", hasMonthly)}`
+    : `<label>${annualLabel}</label>${editing ? `<input id="annualValue" type="number" step="0.01" value="${round2(annual[annualKey])}" ${hasMonthly ? "disabled" : ""}>` : `<strong>${money(annual[annualKey])}</strong>`}`;
+  const insuranceTaxNotice = isInsurance
+    ? `<small class="insurance-tax-notice">Versicherungssteuer für ${year}: ${num(insuranceTaxRateForYear(year))} %</small>`
+    : "";
+  let html = `<div class="content-panel"><div class="annual-entry ${isInsurance ? "insurance-annual " : ""}${hasMonthly ? "locked" : ""}">${annualFields}<small ${isInsurance ? "data-insurance-hint" : ""}>${hint}</small>${insuranceTaxNotice}</div><div class="monthly-wrap"><table class="monthly-table${isInsurance ? " insurance-table" : ""}"><thead><tr><th>Feld</th>${rows.map((r) => `<th>${r.monthName}${isInsurance ? insuranceHeader : ""}</th>`).join("")}<th>Jahr${isInsurance ? insuranceHeader : ""}</th></tr></thead><tbody>`;
 
   for (const col of monthlyCols) {
     const isTaxMonthly = col === "taxMonthly";
@@ -957,18 +1042,27 @@ function renderAnnualMonthly() {
     html += `<tr class="${calc ? "calculated-row" : ""}"><td>${esc(label)}${calc ? " · berechnet" : ""}</td>`;
     rows.forEach((r, i) => {
       const value = isTaxMonthly ? r.taxMonthly : r[col];
-      const lock = calc || (hasAnnual && (isTaxMonthly || ["BY", "BZ", "CB"].includes(col)));
+      const lock = calc || (hasAnnual && (isTaxMonthly || insurancePremiumCols.includes(col)));
       if (isTaxMonthly) {
         html += `<td>${editing ? `<input type="number" step="0.01" data-tax-month="${i}" value="${value === "" || value === null || value === undefined ? "" : esc(round2(value))}" ${lock ? "disabled" : ""}>` : money(r.CO)}</td>`;
+      } else if (col === "CE") {
+        html += `<td data-insurance-total="${esc(label)}">${insurancePair(value, label)}</td>`;
+      } else if (insurancePremiumCols.includes(col)) {
+        const inputData = insuranceEditing ? `data-insurance-month="${i}" data-insurance-col="${col}"` : "";
+        html += `<td>${insurancePair(value, `${label} ${r.monthName}`, inputData, lock)}</td>`;
       } else {
         html += `<td>${editing ? monthlyInput(col, value, i, lock) : displayMonthly(col, value)}</td>`;
       }
     });
-    html += annualCell(col, v, rows) + "</tr>";
+    const paired = isInsurance && (col === "CE" || insurancePremiumCols.includes(col));
+    html += (paired
+      ? `<td data-insurance-year="${col}">${insurancePair(annualValue(col, v, rows), label)}</td>`
+      : annualCell(col, v, rows)) + "</tr>";
   }
   html += "</tbody></table></div></div>";
   $("#tabContent").innerHTML = html;
   bindInputs();
+  if (isInsurance) bindInsuranceInputs(v, annual, rows);
 
   $$('[data-tax-month]').forEach((el) => {
     const handler = () => {
@@ -1088,14 +1182,14 @@ function applyMutualLocks() {
   }
   if (activeTab === "versicherung") {
     const annual = n(draft.annual?.[year]?.insuranceAnnual);
-    const hasMonthly = (draft.monthly?.[year] || []).some(
-      (r) => n(r.BY) + n(r.BZ) + n(r.CB) > 0,
-    );
-    const annualInput = $("#annualValue");
-    if (annualInput) annualInput.disabled = hasMonthly;
-    $$("[data-month]").forEach((el) => {
-      if (["BY", "BZ", "CB"].includes(el.dataset.col)) el.disabled = annual > 0;
-    });
+    const hasMonthly = hasMonthlyInsurance(draft.monthly[year]);
+    $$("[data-insurance-annual]").forEach((el) => { el.disabled = hasMonthly; });
+    $$("[data-insurance-month]").forEach((el) => { el.disabled = annual > 0; });
+    const hint = $("[data-insurance-hint]");
+    if (hint) {
+      hint.closest(".annual-entry").classList.toggle("locked", hasMonthly);
+      hint.textContent = insuranceHint(hasMonthly, annual > 0);
+    }
   }
   if (activeTab === "steuern") {
     const annual = n(draft.annual?.[year]?.taxAnnual);
@@ -1606,6 +1700,10 @@ function refreshAnnualDisplay(v) {
   const rows = v.monthly[year];
   $$("[data-annual-col]").forEach((cell) => {
     cell.textContent = displayAnnual(cell.dataset.annualCol, v, rows);
+  });
+  $$("[data-insurance-year]").forEach((cell) => {
+    const col = cell.dataset.insuranceYear;
+    cell.innerHTML = insurancePair(annualValue(col, v, rows), headers[col] || col);
   });
   const notice = $("#mileageNotice");
   if (notice) notice.innerHTML = mileageNotice(v);
@@ -2848,6 +2946,7 @@ async function restoreBackup(e) {
     const data = JSON.parse(await file.text());
     if (!Array.isArray(data.vehicles))
       throw new Error("Die Datei enthält keine gültigen Fahrzeugdaten.");
+    const insuranceTaxRates = normalizeInsuranceTaxRates(data.settings?.insuranceTaxRates);
     if (
       !confirm(
         `Backup vom ${data.exportedAt ? new Date(data.exportedAt).toLocaleString("de-DE") : "unbekannten Zeitpunkt"} mit ${data.vehicles.length} Fahrzeugen einspielen? Die aktuellen Firestore-Daten werden ersetzt.`,
@@ -2857,7 +2956,7 @@ async function restoreBackup(e) {
     showLoading("Backup einspielen", "Vorhandene Fahrzeugdaten werden ersetzt …", 5);
     await waitForLoadingPaint();
     vehicles = data.vehicles;
-    settings = { ...defaultSettings, ...(data.settings || {}) };
+    settings = { ...defaultSettings, ...(data.settings || {}), insuranceTaxRates };
     normalizeVehicles();
     await replaceAllCloudData();
     await setDoc(doc(fleetDb, "settings", "general"), settings, {
@@ -2931,6 +3030,46 @@ function addCompanySetting(type) {
   const inputs = $$(`[data-company-type="${type}"]`);
   inputs[inputs.length - 1]?.focus();
 }
+function normalizeInsuranceTaxRates(entries = []) {
+  if (!Array.isArray(entries)) throw new Error("Die Versicherungssteuersätze müssen als Liste vorliegen.");
+  const years = new Set();
+  return entries.map((entry) => {
+    const yearText = String(entry?.year ?? "").trim();
+    const rateText = String(entry?.rate ?? "").trim();
+    if (!/^[1-9]\d{3}$/.test(yearText))
+      throw new Error("Bitte für jeden Versicherungssteuersatz ein vierstelliges Gültigkeitsjahr eingeben.");
+    const effectiveYear = Number(yearText);
+    if (years.has(effectiveYear))
+      throw new Error(`Für ${effectiveYear} ist bereits ein Versicherungssteuersatz eingetragen.`);
+    const rate = Number(rateText.replace(",", "."));
+    if (!/^\d+(?:[,.]\d{1,2})?$/.test(rateText) || !Number.isFinite(rate))
+      throw new Error(`Bitte für ${effectiveYear} einen Versicherungssteuersatz ab 0 mit höchstens zwei Nachkommastellen eingeben.`);
+    years.add(effectiveYear);
+    return { year: effectiveYear, rate };
+  }).sort((a, b) => a.year - b.year);
+}
+
+function addInsuranceTaxRateRow(entry) {
+  const box = $("#insuranceTaxRateList");
+  box.insertAdjacentHTML("beforeend", `<div class="insurance-tax-setting-row" data-insurance-tax-row>
+    <label>Gültig ab Jahr<input type="text" inputmode="numeric" data-tax-effective-year value="${entry?.year ?? ""}"></label>
+    <label>Steuersatz (%)<input type="text" inputmode="decimal" data-tax-rate value="${entry ? num(entry.rate).replaceAll(".", "") : ""}"></label>
+    <button type="button" class="danger subtle">Entfernen</button>
+  </div>`);
+  const row = box.lastElementChild;
+  row.querySelector("button").onclick = () => row.remove();
+  return row.querySelector("[data-tax-effective-year]");
+}
+
+function changedInsuranceTaxYears(previous, next) {
+  const years = [...new Set([...previous, ...next].map((entry) => entry.year))].sort((a, b) => a - b);
+  return years.flatMap((start, index) => {
+    if (insuranceTaxRateForYear(start, previous) === insuranceTaxRateForYear(start, next)) return [];
+    const end = years[index + 1] - 1;
+    return [Number.isNaN(end) ? `ab ${start}` : start === end ? String(start) : `${start}–${end}`];
+  });
+}
+
 function openSettings() {
   if (!isAdmin()) return;
   const f = $("#settingsForm");
@@ -2940,6 +3079,11 @@ function openSettings() {
     else f.elements[k].value = v;
   }
   renderCompanySettings();
+  $("#insuranceTaxStandard").textContent = `${num(standardInsuranceTaxRate)} %`;
+  $("#insuranceTaxRateList").replaceChildren();
+  settings.insuranceTaxRates.forEach(addInsuranceTaxRateRow);
+  $("#insuranceTaxError").textContent = "";
+  $("#addInsuranceTaxRate").onclick = () => addInsuranceTaxRateRow().focus();
   $("#addOwnerCompany").onclick = () => addCompanySetting("owner");
   $("#addUserCompany").onclick = () => addCompanySetting("user");
   openModal("settingsModal");
@@ -2948,10 +3092,34 @@ async function saveSettings(e) {
   if (!isAdmin()) return;
   e.preventDefault();
   const f = e.target;
+  const error = $("#insuranceTaxError");
+  const submit = f.querySelector('[type="submit"]');
+  if (submit.disabled) return;
+  error.textContent = "";
+  let insuranceTaxRates;
+  try {
+    insuranceTaxRates = normalizeInsuranceTaxRates($$("[data-insurance-tax-row]").map((row) => ({
+      year: row.querySelector("[data-tax-effective-year]").value,
+      rate: row.querySelector("[data-tax-rate]").value,
+    })));
+  } catch (validationError) {
+    error.textContent = validationError.message;
+    return;
+  }
+  const previousRates = settings.insuranceTaxRates;
+  const correctsExistingRate = previousRates.some((previous) =>
+    !insuranceTaxRates.some((next) => next.year === previous.year && next.rate === previous.rate));
+  if (correctsExistingRate) {
+    const changedYears = changedInsuranceTaxYears(previousRates, insuranceTaxRates);
+    if (changedYears.length && !confirm(
+      `Die Bruttodarstellung ändert sich für folgende Jahre: ${changedYears.join(", ")}. Änderungen speichern?`,
+    )) return;
+  }
   syncCompanySettingsFromUi();
   const ownerCompanies = normalizeCompanyList(settings.ownerCompanies);
   const userCompanies = normalizeCompanyList(settings.userCompanies);
-  settings = {
+  const updatedSettings = {
+    insuranceTaxRates,
     remindFirstAid: f.remindFirstAid.checked,
     firstAidDays: Number(f.firstAidDays.value || 0),
     remindHu: f.remindHu.checked,
@@ -2965,12 +3133,18 @@ async function saveSettings(e) {
     ownerCompanies,
     userCompanies,
   };
-  showLoading("Einstellungen speichern", "Erinnerungseinstellungen werden gespeichert …");
+  submit.disabled = true;
+  showLoading("Einstellungen speichern", "Allgemeine Einstellungen werden gespeichert …");
   try {
-    await setDoc(doc(fleetDb, "settings", "general"), settings, { merge: true });
+    await setDoc(doc(fleetDb, "settings", "general"), updatedSettings, { merge: true });
+    settings = updatedSettings;
     closeModal("settingsModal");
     if (!$("#dashboard").classList.contains("hidden")) renderDashboard();
+    else if (activeTab === "versicherung" && insuranceTaxRateForYear(year, previousRates) !== insuranceTaxRateForYear(year)) renderContent();
+  } catch (saveError) {
+    error.textContent = `Die Einstellungen konnten nicht gespeichert werden. ${saveError.message}`;
   } finally {
+    submit.disabled = false;
     hideLoading();
   }
 }
