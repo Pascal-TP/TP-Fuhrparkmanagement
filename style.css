@@ -1606,3 +1606,70 @@ button.danger.subtle:hover { background: #fff4f3; }
 }
 .help-button:hover { filter: brightness(0.95); }
 .help-button:focus-visible { outline: 3px solid #263238; outline-offset: 2px; }
+
+.insurance-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.insurance-annual {
+  display: block;
+}
+.insurance-annual .insurance-pair {
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.insurance-table .insurance-pair input {
+  min-width: 0;
+  padding: 5px 3px;
+  font-size: 12px;
+}
+.insurance-table .insurance-pair span {
+  white-space: nowrap;
+}
+.insurance-table .insurance-pair {
+  min-width: 130px;
+}
+.insurance-captions {
+  margin-top: 4px;
+  font-size: 12px;
+}
+@media (max-width: 650px) {
+  .insurance-annual label {
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .insurance-table th:first-child,
+  .insurance-table td:first-child {
+    width: 96px;
+    min-width: 96px;
+    max-width: 96px;
+    overflow-wrap: anywhere;
+  }
+}
+
+.insurance-tax-notice {
+  display: block;
+  margin-top: 6px;
+}
+.insurance-tax-setting-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  gap: 8px;
+  align-items: end;
+}
+.insurance-tax-add {
+  margin-top: 8px;
+}
+#insuranceTaxError:empty {
+  display: none;
+}
+@media (max-width: 620px) {
+  .insurance-tax-setting-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .insurance-tax-setting-row button {
+    justify-self: start;
+  }
+}

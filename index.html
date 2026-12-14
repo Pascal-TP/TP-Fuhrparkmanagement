@@ -3,9 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>TP-Fuhrparkmanagement 2.12.4</title>
+    <title>TP-Fuhrparkmanagement 2.12.6</title>
     <link rel="icon" href="favicon.ico">
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=2.12.6" />
   </head>
   <body>
     <div id="loginView" class="login-view">
@@ -286,6 +286,16 @@
               <div id="userCompanyList" class="company-setting-list"></div>
             </section>
           </div>
+          <section class="company-settings" aria-labelledby="insuranceTaxHeading">
+            <div class="company-settings-head">
+              <h4 id="insuranceTaxHeading">Versicherungssteuer</h4>
+              <p>Der Standardsteuersatz von <strong id="insuranceTaxStandard"></strong> gilt bis zum ersten hinterlegten Gültigkeitsjahr. Jeder weitere Steuersatz gilt ab seinem Gültigkeitsjahr für alle Fahrzeuge.</p>
+              <p>Beim Korrigieren oder Entfernen eines hinterlegten Steuersatzes kann sich die Bruttodarstellung betroffener Jahre ändern.</p>
+            </div>
+            <div class="company-setting-list" id="insuranceTaxRateList"></div>
+            <button type="button" id="addInsuranceTaxRate" class="secondary small insurance-tax-add">+ Weiteren Steuersatz hinzufügen</button>
+          </section>
+          <p id="insuranceTaxError" class="error-text" role="alert"></p>
           <div class="modal-actions">
             <button type="button" data-close="settingsModal" class="secondary">
               Abbrechen</button
@@ -409,6 +419,6 @@
       </div>
     </div>
 
-    <script type="module" src="js/app.js?v=2.12.4"></script>
+    <script type="module" src="js/app.js?v=2.12.6"></script>
   </body>
 </html>
